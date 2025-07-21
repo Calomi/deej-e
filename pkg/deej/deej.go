@@ -165,6 +165,13 @@ func (d *Deej) run() {
 					"This serial port doesn't exist, check your configuration and make sure it's set correctly.")
 
 				d.signalStop()
+			} else {
+				d.logger.Warnw("Failed to connect to Arduino", "error", err)
+
+				d.notifier.Notify("Unexpected!",
+					"Unexpected error while connecting to Arduino, check the logs for more details.")
+
+				d.signalStop()
 			}
 		}
 	}()
