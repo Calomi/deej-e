@@ -6,9 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"regexp"
 	"runtime"
 	"syscall"
+	"time"
 
+	"github.com/jacobsa/go-serial/serial"
 	"go.uber.org/zap"
 )
 
@@ -157,4 +160,117 @@ func IsNoiseFilter(stableCount *[]float32, oneLastSeen *[]float32, secondLastSee
 		}
 	}
 	return isNoise
+}
+
+// ListAvailableCOMPorts returns a list of available COM ports on Windows
+func ListAvailableCOMPorts(logger *zap.SugaredLogger) ([]string, error) {
+	ports := []string{}
+	logger.Infow("Listing available COM ports")
+	// Try COM1 through COM50 (reasonable range for most systems)
+	for i := 1; i <= 50; i++ {
+		portName := fmt.Sprintf("COM%d", i)
+		logger.Infow("Checking port", "port", portName)
+		// Try to open the port briefly to see if it exists
+		options := serial.OpenOptions{
+			PortName:        portName,
+			BaudRate:        9600,
+			DataBits:        8,
+			StopBits:        1,
+			MinimumReadSize: 0,
+		}
+
+		conn, err := serial.Open(options)
+		if err == nil {
+			logger.Infow("Port is available", "port", portName)
+			conn.Close()
+			ports = append(ports, portName)
+		} else {
+			logger.Infow("Port is not available", "port", portName, "error", err)
+		}
+	}
+
+	return ports, nil
+}
+
+// IsDeejArduino checks if a COM port contains a deej Arduino by attempting to read
+// the expected data format (e.g., "1023|512|0|256|1023\r\n")
+func IsDeejArduino(portName string, baudRate int, logger *zap.SugaredLogger) bool {
+	logger.Infow("Checking if port is a deej Arduino", "port", portName)
+	options := serial.OpenOptions{
+		PortName:        portName,
+		BaudRate:        uint(baudRate),
+		DataBits:        8,
+		StopBits:        1,
+		MinimumReadSize: 0,
+	}
+	conn, err := serial.Open(options)
+	if err != nil {
+		logger.Infow("Port is not a available for checking it", "port", portName, "error", err)
+		return false
+	}
+	defer conn.Close()
+
+	// Read a few lines to see if we get the expected format
+	expectedPattern := regexp.MustCompile(`^\d{1,4}(\|\d{1,4})+`)
+
+	for i := 0; i < 3; i++ { // Try up to 3 lines
+		buffer := make([]byte, 100)
+		logger.Infow("Reading from port", "port", portName)
+
+		// Crear un channel para el resultado de la lectura
+		readResult := make(chan struct {
+			n   int
+			err error
+		})
+
+		// Ejecutar la lectura en una goroutine
+		go func() {
+			n, err := conn.Read(buffer)
+			readResult <- struct {
+				n   int
+				err error
+			}{n, err}
+		}()
+
+		// Esperar con timeout (2 segundos)
+		select {
+		case result := <-readResult:
+			logger.Infow("Read from port", "port", portName, "n", result.n)
+			if result.err != nil || result.n == 0 {
+				logger.Infow("Error reading from port", "port", portName, "error", result.err)
+				continue
+			}
+
+			line := string(buffer[:result.n])
+			logger.Infow("Line read from port", "port", portName, "line", line)
+			if expectedPattern.MatchString(line) {
+				logger.Infow("Found deej Arduino on port", "port", portName)
+				return true
+			}
+		case <-time.After(2 * time.Second):
+			logger.Infow("Timeout reading from port", "port", portName)
+			continue
+		}
+	}
+
+	return false
+}
+
+// FindDeejArduinoPort searches for a deej Arduino across available COM ports
+func FindDeejArduinoPort(baudRate int, loopDelay time.Duration, logger *zap.SugaredLogger) (string, error) {
+	ports, err := ListAvailableCOMPorts(logger)
+	if err != nil {
+		return "", fmt.Errorf("list COM ports: %w", err)
+	}
+
+	// TODO: add go routing loop with delay
+	for _, port := range ports {
+		logger.Infow("Checking port", "port", port)
+		if IsDeejArduino(port, baudRate, logger) {
+			logger.Infow("Found deej Arduino on port", "port", port)
+			return port, nil
+		}
+	}
+
+	return "", fmt.Errorf("no deej Arduino found on any available COM port")
 }
