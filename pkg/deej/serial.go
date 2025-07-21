@@ -74,6 +74,44 @@ func (sio *SerialIO) Start() error {
 		return errors.New("serial: connection already active")
 	}
 
+	// First try the configured port
+	if err := sio.connectToPort(sio.deej.config.ConnectionInfo.COMPort); err == nil {
+		return nil
+	}
+
+	// If auto-detect is disabled, return the error
+	if !sio.deej.config.AutoDetectArduino {
+		sio.logger.Warnw("Auto-detect is disabled, not searching for Arduino", "configuredPort", sio.deej.config.ConnectionInfo.COMPort)
+		return fmt.Errorf("failed to connect to configured port %s and auto-detect is disabled", sio.deej.config.ConnectionInfo.COMPort)
+	}
+
+	// If configured port fails, try to find Arduino automatically
+	sio.logger.Infow("Configured port failed, searching for deej Arduino automatically",
+		"configuredPort", sio.deej.config.ConnectionInfo.COMPort)
+
+	foundPort, err := util.FindDeejArduinoPort(sio.deej.config.ConnectionInfo.BaudRate, 2*time.Second, sio.logger)
+	if err != nil {
+		sio.logger.Warnw("Failed to find deej Arduino automatically", "error", err)
+		return fmt.Errorf("find deej Arduino: %w", err)
+	}
+
+	sio.logger.Infow("Found deej Arduino on port", "foundPort", foundPort)
+
+	// Try to connect to the found port
+	if err := sio.connectToPort(foundPort); err != nil {
+		sio.logger.Warnw("Failed to connect to found port", "port", foundPort, "error", err)
+		return fmt.Errorf("connect to found port %s: %w", foundPort, err)
+	}
+
+	// Update the config with the found port for future use
+	sio.deej.config.ConnectionInfo.COMPort = foundPort
+	sio.logger.Infow("Updated config with found port", "newPort", foundPort)
+
+	return nil
+}
+
+// connectToPort attempts to connect to a specific port
+func (sio *SerialIO) connectToPort(portName string) error {
 	// set minimum read size according to platform (0 for windows, 1 for linux)
 	// this prevents a rare bug on windows where serial reads get congested,
 	// resulting in significant lag
@@ -83,7 +121,7 @@ func (sio *SerialIO) Start() error {
 	}
 
 	sio.connOptions = serial.OpenOptions{
-		PortName:        sio.deej.config.ConnectionInfo.COMPort,
+		PortName:        portName,
 		BaudRate:        uint(sio.deej.config.ConnectionInfo.BaudRate),
 		DataBits:        8,
 		StopBits:        1,
@@ -98,8 +136,6 @@ func (sio *SerialIO) Start() error {
 	var err error
 	sio.conn, err = serial.Open(sio.connOptions)
 	if err != nil {
-
-		// might need a user notification here, TBD
 		sio.logger.Warnw("Failed to open serial connection", "error", err)
 		return fmt.Errorf("open serial connection: %w", err)
 	}
