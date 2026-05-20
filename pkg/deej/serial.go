@@ -22,6 +22,7 @@ type SerialIO struct {
 
 	stopChannel chan bool
 	connected   bool
+	searching   bool
 	connOptions serial.OpenOptions
 	conn        io.ReadWriteCloser
 
@@ -53,7 +54,7 @@ func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
 	sio := &SerialIO{
 		deej:                deej,
 		logger:              logger,
-		stopChannel:         make(chan bool),
+		stopChannel:         make(chan bool, 1),
 		connected:           false,
 		conn:                nil,
 		sliderMoveConsumers: []chan SliderMoveEvent{},
@@ -77,39 +78,49 @@ func (sio *SerialIO) Start() error {
 	}
 
 	// First try the configured port
-	if err := sio.connectToPort(sio.deej.config.ConnectionInfo.COMPort); err == nil {
+	configuredPort := sio.deej.config.ConnectionInfo.COMPort
+	configuredPortErr := sio.connectToPort(configuredPort)
+	if configuredPortErr == nil {
 		return nil
 	}
 
 	// If auto-detect is disabled, return the error
 	if !sio.deej.config.AutoDetectArduino {
-		sio.logger.Warnw("Auto-detect is disabled, not searching for Arduino", "configuredPort", sio.deej.config.ConnectionInfo.COMPort)
-		return fmt.Errorf("failed to connect to configured port %s and auto-detect is disabled", sio.deej.config.ConnectionInfo.COMPort)
+		sio.logger.Warnw("Auto-detect is disabled, not searching for Arduino", "configuredPort", configuredPort)
+		return fmt.Errorf("failed to connect to configured port %s and auto-detect is disabled: %w", configuredPort, configuredPortErr)
 	}
 
 	// If configured port fails, try to find Arduino automatically
 	sio.logger.Infow("Configured port failed, searching for deej Arduino automatically",
-		"configuredPort", sio.deej.config.ConnectionInfo.COMPort)
+		"configuredPort", configuredPort,
+		"error", configuredPortErr)
 
-	foundPort, err := util.FindDeejArduinoPortWithStop(sio.stopChannel, sio.deej.config.ConnectionInfo.BaudRate, 2*time.Second, sio.logger)
-	if err != nil {
-		sio.logger.Warnw("Failed to find deej Arduino automatically", "error", err)
-		return fmt.Errorf("find deej Arduino: %w", err)
+	sio.deej.notifier.Notify("Buscando Arduino deej", "Conecta el cable USB para continuar.")
+
+	for {
+		sio.searching = true
+		foundPort, err := util.FindDeejArduinoPortWithStop(sio.stopChannel, sio.deej.config.ConnectionInfo.BaudRate, 2*time.Second, sio.logger)
+		sio.searching = false
+		if err != nil {
+			sio.logger.Warnw("Failed to find deej Arduino automatically", "error", err)
+			return fmt.Errorf("find deej Arduino: %w", err)
+		}
+
+		sio.logger.Infow("Found deej Arduino on port", "foundPort", foundPort)
+
+		// Try to connect to the found port
+		if err := sio.connectToPort(foundPort); err != nil {
+			sio.logger.Warnw("Failed to connect to found port, continuing search", "port", foundPort, "error", err)
+			continue
+		}
+
+		// Update the config with the found port for future use
+		sio.deej.config.ConnectionInfo.COMPort = foundPort
+		sio.logger.Infow("Updated config with found port", "newPort", foundPort)
+		sio.deej.notifier.Notify("Arduino conectado", fmt.Sprintf("Conectado en %s.", foundPort))
+
+		return nil
 	}
-
-	sio.logger.Infow("Found deej Arduino on port", "foundPort", foundPort)
-
-	// Try to connect to the found port
-	if err := sio.connectToPort(foundPort); err != nil {
-		sio.logger.Warnw("Failed to connect to found port", "port", foundPort, "error", err)
-		return fmt.Errorf("connect to found port %s: %w", foundPort, err)
-	}
-
-	// Update the config with the found port for future use
-	sio.deej.config.ConnectionInfo.COMPort = foundPort
-	sio.logger.Infow("Updated config with found port", "newPort", foundPort)
-
-	return nil
 }
 
 // connectToPort attempts to connect to a specific port
@@ -175,9 +186,13 @@ func (sio *SerialIO) connectToPort(portName string) error {
 
 // Stop signals us to shut down our serial connection, if one is active
 func (sio *SerialIO) Stop() {
-	if sio.connected {
+	if sio.connected || sio.searching {
 		sio.logger.Debug("Shutting down serial connection")
-		sio.stopChannel <- true
+		select {
+		case sio.stopChannel <- true:
+		default:
+			sio.logger.Debug("Serial stop already pending")
+		}
 	} else {
 		sio.logger.Debug("Not currently connected, nothing to stop")
 	}
@@ -299,7 +314,6 @@ func (sio *SerialIO) waitForExpectedLine(logger *zap.SugaredLogger, conn io.Clos
 }
 
 func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
-
 	ch := make(chan string)
 
 	go func() {
