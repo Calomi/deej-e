@@ -146,6 +146,11 @@ func (d *Deej) run() {
 		if err := d.serial.Start(); err != nil {
 			d.logger.Warnw("Failed to start first-time serial connection", "error", err)
 
+			if d.config.AutoDetectArduino {
+				d.logger.Warnw("Serial connection ended while auto-detect is enabled, keeping app alive", "error", err)
+				return
+			}
+
 			// If the port is busy, that's because something else is connected - notify and quit
 			if errors.Is(err, os.ErrPermission) {
 				d.logger.Warnw("Serial port seems busy, notifying user and closing",
