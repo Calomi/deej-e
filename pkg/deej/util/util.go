@@ -15,6 +15,9 @@ import (
 	"go.uber.org/zap"
 )
 
+// ExpectedLinePattern matches deej Arduino slider lines with at least two values.
+var ExpectedLinePattern = regexp.MustCompile(`^\d{1,4}(\|\d{1,4})+\r?\n?$`)
+
 // EnsureDirExists creates the given directory path if it doesn't already exist
 func EnsureDirExists(path string) error {
 	if err := os.MkdirAll(path, os.ModePerm); err != nil {
