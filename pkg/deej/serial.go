@@ -89,7 +89,7 @@ func (sio *SerialIO) Start() error {
 	sio.logger.Infow("Configured port failed, searching for deej Arduino automatically",
 		"configuredPort", sio.deej.config.ConnectionInfo.COMPort)
 
-	foundPort, err := util.FindDeejArduinoPort(sio.deej.config.ConnectionInfo.BaudRate, 2*time.Second, sio.logger)
+	foundPort, err := util.FindDeejArduinoPortWithStop(sio.stopChannel, sio.deej.config.ConnectionInfo.BaudRate, 2*time.Second, sio.logger)
 	if err != nil {
 		sio.logger.Warnw("Failed to find deej Arduino automatically", "error", err)
 		return fmt.Errorf("find deej Arduino: %w", err)
