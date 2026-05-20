@@ -258,7 +258,6 @@ func (sio *SerialIO) close(logger *zap.SugaredLogger) {
 	sio.connected = false
 }
 
-func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
 func (sio *SerialIO) waitForExpectedLine(logger *zap.SugaredLogger, conn io.Closer, reader *bufio.Reader, timeout time.Duration) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -298,6 +297,8 @@ func (sio *SerialIO) waitForExpectedLine(logger *zap.SugaredLogger, conn io.Clos
 		}
 	}
 }
+
+func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
 
 	ch := make(chan string)
 
