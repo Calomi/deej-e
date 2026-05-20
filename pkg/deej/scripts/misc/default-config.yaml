@@ -27,5 +27,6 @@ baud_rate: 9600
 noise_reduction: default
 
 # automatically detect and connect to deej Arduino if the configured port fails
+# when enabled, com_port is only the first port deej tries
 # set to false to disable automatic detection and only use the configured port
 auto_detect_arduino: true
