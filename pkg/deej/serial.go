@@ -40,6 +40,11 @@ type SliderMoveEvent struct {
 	PercentValue float32
 }
 
+type serialLineReadResult struct {
+	line string
+	err  error
+}
+
 // NewSerialIO creates a SerialIO instance that uses the provided deej
 // instance's connection info to establish communications with the arduino chip
 func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
@@ -138,13 +143,20 @@ func (sio *SerialIO) connectToPort(portName string) error {
 	}
 
 	namedLogger := sio.logger.Named(strings.ToLower(sio.connOptions.PortName))
+	connReader := bufio.NewReader(sio.conn)
+
+	if sio.deej.config.AutoDetectArduino {
+		if err := sio.waitForExpectedLine(namedLogger, sio.conn, connReader, 2*time.Second); err != nil {
+			sio.conn = nil
+			return fmt.Errorf("validate serial connection: %w", err)
+		}
+	}
 
 	namedLogger.Infow("Connected", "conn", sio.conn)
 	sio.connected = true
 
 	// read lines or await a stop
 	go func() {
-		connReader := bufio.NewReader(sio.conn)
 		lineChannel := sio.readLine(namedLogger, connReader)
 
 		for {
@@ -247,6 +259,46 @@ func (sio *SerialIO) close(logger *zap.SugaredLogger) {
 }
 
 func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
+func (sio *SerialIO) waitForExpectedLine(logger *zap.SugaredLogger, conn io.Closer, reader *bufio.Reader, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	closeConn := func() {
+		if err := conn.Close(); err != nil {
+			logger.Debugw("Failed to close serial connection after validation failure", "error", err)
+		}
+	}
+
+	for {
+		readResult := make(chan serialLineReadResult, 1)
+		go func() {
+			line, err := reader.ReadString('\n')
+			readResult <- serialLineReadResult{line: line, err: err}
+		}()
+
+		select {
+		case result := <-readResult:
+			if result.err != nil {
+				closeConn()
+				return fmt.Errorf("read validation line: %w", result.err)
+			}
+
+			if sio.deej.Verbose() {
+				logger.Debugw("Read validation line", "line", result.line)
+			}
+
+			if util.ExpectedLinePattern.MatchString(result.line) {
+				return nil
+			}
+
+			logger.Debugw("Ignoring non-deej serial line during validation", "line", result.line)
+		case <-timer.C:
+			closeConn()
+			return fmt.Errorf("timed out waiting for deej serial data")
+		}
+	}
+}
+
 	ch := make(chan string)
 
 	go func() {
