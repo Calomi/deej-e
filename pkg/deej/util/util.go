@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bufio"
 	"fmt"
 	"math"
 	"os"
@@ -45,7 +46,7 @@ func Linux() bool {
 // SetupCloseHandler creates a 'listener' on a new goroutine which will notify the
 // program if it receives an interrupt from the OS
 func SetupCloseHandler() chan os.Signal {
-	c := make(chan os.Signal)
+	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	return c
@@ -167,38 +168,16 @@ func IsNoiseFilter(stableCount *[]float32, oneLastSeen *[]float32, secondLastSee
 
 // ListAvailableCOMPorts returns a list of available COM ports on Windows
 func ListAvailableCOMPorts(logger *zap.SugaredLogger) ([]string, error) {
-	ports := []string{}
-	logger.Infow("Listing available COM ports")
-	// Try COM1 through COM50 (reasonable range for most systems)
-	for i := 1; i <= 50; i++ {
-		portName := fmt.Sprintf("COM%d", i)
-		logger.Infow("Checking port", "port", portName)
-		// Try to open the port briefly to see if it exists
-		options := serial.OpenOptions{
-			PortName:        portName,
-			BaudRate:        9600,
-			DataBits:        8,
-			StopBits:        1,
-			MinimumReadSize: 0,
-		}
-
-		conn, err := serial.Open(options)
-		if err == nil {
-			logger.Infow("Port is available", "port", portName)
-			conn.Close()
-			ports = append(ports, portName)
-		} else {
-			logger.Infow("Port is not available", "port", portName, "error", err)
-		}
-	}
-
-	return ports, nil
+	logger.Debugw("Listing available COM ports")
+	return listAvailableCOMPorts(logger)
 }
 
 // IsDeejArduino checks if a COM port contains a deej Arduino by attempting to read
 // the expected data format (e.g., "1023|512|0|256|1023\r\n")
 func IsDeejArduino(portName string, baudRate int, logger *zap.SugaredLogger) bool {
-	logger.Infow("Checking if port is a deej Arduino", "port", portName)
+	const probeTimeout = 2 * time.Second
+
+	logger.Debugw("Checking if port is a deej Arduino", "port", portName)
 	options := serial.OpenOptions{
 		PortName:        portName,
 		BaudRate:        uint(baudRate),
@@ -208,58 +187,57 @@ func IsDeejArduino(portName string, baudRate int, logger *zap.SugaredLogger) boo
 	}
 	conn, err := serial.Open(options)
 	if err != nil {
-		logger.Infow("Port is not a available for checking it", "port", portName, "error", err)
+		logger.Debugw("Port is not available for Arduino probing", "port", portName, "error", err)
 		return false
 	}
-	defer func() {
-		logger.Infow("closing conn with defer", "port", portName)
-		conn.Close()
-	}()
+	closed := false
+	closeConn := func() {
+		if !closed {
+			closed = true
+			conn.Close()
+		}
+	}
+	defer closeConn()
 
-	// Read a few lines to see if we get the expected format
-	expectedPattern := regexp.MustCompile(`^\d{1,4}(\|\d{1,4})+`)
+	reader := bufio.NewReader(conn)
+	timer := time.NewTimer(probeTimeout)
+	defer timer.Stop()
 
-	for i := 0; i < 3; i++ { // Try up to 3 lines
-		buffer := make([]byte, 100)
-		logger.Infow("Reading from port", "port", portName)
-
-		// Crear un channel para el resultado de la lectura
+	for {
+		logger.Debugw("Reading line from port", "port", portName)
 		readResult := make(chan struct {
-			n   int
-			err error
-		})
+			line string
+			err  error
+		}, 1)
 
-		// Ejecutar la lectura en una goroutine
 		go func() {
-			n, err := conn.Read(buffer)
+			line, err := reader.ReadString('\n')
 			readResult <- struct {
-				n   int
-				err error
-			}{n, err}
+				line string
+				err  error
+			}{line, err}
 		}()
 
-		// Esperar con timeout (2 segundos)
 		select {
 		case result := <-readResult:
-			logger.Infow("Read from port", "port", portName, "n", result.n)
-			if result.err != nil || result.n == 0 {
-				logger.Infow("Error reading from port", "port", portName, "error", result.err)
-				continue
+			if result.err != nil {
+				logger.Debugw("Error reading from port", "port", portName, "error", result.err)
+				return false
 			}
 
-			line := string(buffer[:result.n])
-			logger.Infow("Line read from port", "port", portName, "line", line)
-			if expectedPattern.MatchString(line) {
+			logger.Debugw("Line read from port", "port", portName, "line", result.line)
+			if ExpectedLinePattern.MatchString(result.line) {
 				logger.Infow("Found deej Arduino on port", "port", portName)
 				return true
 			}
-		case <-time.After(500 * time.Millisecond):
-			logger.Infow("Timeout reading from port", "port", portName)
-			continue
+
+			logger.Debugw("Ignoring non-deej serial line while probing", "port", portName, "line", result.line)
+		case <-timer.C:
+			logger.Debugw("Timeout reading from port", "port", portName, "timeout", probeTimeout)
+			closeConn()
+			return false
 		}
 	}
-
-	return false
 }
 
 // FindDeejArduinoPortWithStop searches for a deej Arduino across available COM ports
@@ -286,7 +264,7 @@ func FindDeejArduinoPortWithStop(stopChan <-chan bool, baudRate int, loopDelay t
 				// Continuar con la búsqueda
 			}
 
-			logger.Infow("Buscando puertos COM disponibles...")
+			logger.Debugw("Buscando puertos COM disponibles...")
 			ports, err := ListAvailableCOMPorts(logger)
 			if err != nil {
 				logger.Warnw("Error al listar puertos COM", "error", err)
@@ -302,7 +280,7 @@ func FindDeejArduinoPortWithStop(stopChan <-chan bool, baudRate int, loopDelay t
 				}
 			}
 
-			logger.Infow("Verificando puertos en busca del Arduino deej", "puertos", len(ports))
+			logger.Debugw("Verificando puertos en busca del Arduino deej", "puertos", len(ports))
 			for _, port := range ports {
 				// Verificar stop antes de cada puerto
 				select {
@@ -315,7 +293,7 @@ func FindDeejArduinoPortWithStop(stopChan <-chan bool, baudRate int, loopDelay t
 				default:
 				}
 
-				logger.Infow("Verificando puerto", "puerto", port)
+				logger.Debugw("Verificando puerto", "puerto", port)
 				if IsDeejArduino(port, baudRate, logger) {
 					logger.Infow("¡Arduino deej encontrado en puerto!", "puerto", port)
 					resultChan <- struct {
@@ -326,7 +304,7 @@ func FindDeejArduinoPortWithStop(stopChan <-chan bool, baudRate int, loopDelay t
 				}
 			}
 
-			logger.Infow("Arduino no encontrado en esta iteración, esperando antes del siguiente intento", "delay", loopDelay)
+			logger.Debugw("Arduino no encontrado en esta iteración, esperando antes del siguiente intento", "delay", loopDelay)
 			select {
 			case <-time.After(loopDelay):
 				continue
