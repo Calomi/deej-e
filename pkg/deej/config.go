@@ -27,6 +27,8 @@ type CanonicalConfig struct {
 
 	NoiseReductionLevel string
 
+	AutoDetectArduino bool
+
 	logger             *zap.SugaredLogger
 	notifier           Notifier
 	stopWatcherChannel chan bool
@@ -53,9 +55,11 @@ const (
 	configKeyCOMPort             = "com_port"
 	configKeyBaudRate            = "baud_rate"
 	configKeyNoiseReductionLevel = "noise_reduction"
+	configKeyAutoDetectArduino   = "auto_detect_arduino"
 
-	defaultCOMPort  = "COM4"
-	defaultBaudRate = 9600
+	defaultCOMPort           = "COM4"
+	defaultBaudRate          = 9600
+	defaultAutoDetectArduino = true
 )
 
 // has to be defined as a non-constant because we're using path.Join
@@ -89,6 +93,7 @@ func NewConfig(logger *zap.SugaredLogger, notifier Notifier) (*CanonicalConfig, 
 	userConfig.SetDefault(configKeyInvertSliders, false)
 	userConfig.SetDefault(configKeyCOMPort, defaultCOMPort)
 	userConfig.SetDefault(configKeyBaudRate, defaultBaudRate)
+	userConfig.SetDefault(configKeyAutoDetectArduino, defaultAutoDetectArduino)
 
 	internalConfig := viper.New()
 	internalConfig.SetConfigName(internalConfigName)
@@ -238,6 +243,7 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 
 	cc.InvertSliders = cc.userConfig.GetBool(configKeyInvertSliders)
 	cc.NoiseReductionLevel = cc.userConfig.GetString(configKeyNoiseReductionLevel)
+	cc.AutoDetectArduino = cc.userConfig.GetBool(configKeyAutoDetectArduino)
 
 	cc.logger.Debug("Populated config fields from vipers")
 

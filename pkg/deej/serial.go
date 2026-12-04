@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,14 +17,12 @@ import (
 
 // SerialIO provides a deej-aware abstraction layer to managing serial I/O
 type SerialIO struct {
-	comPort  string
-	baudRate uint
-
 	deej   *Deej
 	logger *zap.SugaredLogger
 
 	stopChannel chan bool
 	connected   bool
+	searching   bool
 	connOptions serial.OpenOptions
 	conn        io.ReadWriteCloser
 
@@ -44,7 +41,10 @@ type SliderMoveEvent struct {
 	PercentValue float32
 }
 
-var expectedLinePattern = regexp.MustCompile(`^\d{1,4}(\|\d{1,4})*\r\n$`)
+type serialLineReadResult struct {
+	line string
+	err  error
+}
 
 // NewSerialIO creates a SerialIO instance that uses the provided deej
 // instance's connection info to establish communications with the arduino chip
@@ -54,7 +54,7 @@ func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
 	sio := &SerialIO{
 		deej:                deej,
 		logger:              logger,
-		stopChannel:         make(chan bool),
+		stopChannel:         make(chan bool, 1),
 		connected:           false,
 		conn:                nil,
 		sliderMoveConsumers: []chan SliderMoveEvent{},
@@ -77,6 +77,54 @@ func (sio *SerialIO) Start() error {
 		return errors.New("serial: connection already active")
 	}
 
+	// First try the configured port
+	configuredPort := sio.deej.config.ConnectionInfo.COMPort
+	configuredPortErr := sio.connectToPort(configuredPort)
+	if configuredPortErr == nil {
+		return nil
+	}
+
+	// If auto-detect is disabled, return the error
+	if !sio.deej.config.AutoDetectArduino {
+		sio.logger.Warnw("Auto-detect is disabled, not searching for Arduino", "configuredPort", configuredPort)
+		return fmt.Errorf("failed to connect to configured port %s and auto-detect is disabled: %w", configuredPort, configuredPortErr)
+	}
+
+	// If configured port fails, try to find Arduino automatically
+	sio.logger.Infow("Configured port failed, searching for deej Arduino automatically",
+		"configuredPort", configuredPort,
+		"error", configuredPortErr)
+
+	sio.deej.notifier.Notify("Buscando Arduino deej", "Conecta el cable USB para continuar.")
+
+	for {
+		sio.searching = true
+		foundPort, err := util.FindDeejArduinoPortWithStop(sio.stopChannel, sio.deej.config.ConnectionInfo.BaudRate, 2*time.Second, sio.logger)
+		sio.searching = false
+		if err != nil {
+			sio.logger.Warnw("Failed to find deej Arduino automatically", "error", err)
+			return fmt.Errorf("find deej Arduino: %w", err)
+		}
+
+		sio.logger.Infow("Found deej Arduino on port", "foundPort", foundPort)
+
+		// Try to connect to the found port
+		if err := sio.connectToPort(foundPort); err != nil {
+			sio.logger.Warnw("Failed to connect to found port, continuing search", "port", foundPort, "error", err)
+			continue
+		}
+
+		// Update the config with the found port for future use
+		sio.deej.config.ConnectionInfo.COMPort = foundPort
+		sio.logger.Infow("Updated config with found port", "newPort", foundPort)
+		sio.deej.notifier.Notify("Arduino conectado", fmt.Sprintf("Conectado en %s.", foundPort))
+
+		return nil
+	}
+}
+
+// connectToPort attempts to connect to a specific port
+func (sio *SerialIO) connectToPort(portName string) error {
 	// set minimum read size according to platform (0 for windows, 1 for linux)
 	// this prevents a rare bug on windows where serial reads get congested,
 	// resulting in significant lag
@@ -86,7 +134,7 @@ func (sio *SerialIO) Start() error {
 	}
 
 	sio.connOptions = serial.OpenOptions{
-		PortName:        sio.deej.config.ConnectionInfo.COMPort,
+		PortName:        portName,
 		BaudRate:        uint(sio.deej.config.ConnectionInfo.BaudRate),
 		DataBits:        8,
 		StopBits:        1,
@@ -101,26 +149,32 @@ func (sio *SerialIO) Start() error {
 	var err error
 	sio.conn, err = serial.Open(sio.connOptions)
 	if err != nil {
-
-		// might need a user notification here, TBD
 		sio.logger.Warnw("Failed to open serial connection", "error", err)
 		return fmt.Errorf("open serial connection: %w", err)
 	}
 
 	namedLogger := sio.logger.Named(strings.ToLower(sio.connOptions.PortName))
+	connReader := bufio.NewReader(sio.conn)
+
+	if sio.deej.config.AutoDetectArduino {
+		if err := sio.waitForExpectedLine(namedLogger, sio.conn, connReader, 2*time.Second); err != nil {
+			sio.conn = nil
+			return fmt.Errorf("validate serial connection: %w", err)
+		}
+	}
 
 	namedLogger.Infow("Connected", "conn", sio.conn)
 	sio.connected = true
 
 	// read lines or await a stop
 	go func() {
-		connReader := bufio.NewReader(sio.conn)
 		lineChannel := sio.readLine(namedLogger, connReader)
 
 		for {
 			select {
 			case <-sio.stopChannel:
 				sio.close(namedLogger)
+				return
 			case line := <-lineChannel:
 				sio.handleLine(namedLogger, line)
 			}
@@ -132,9 +186,13 @@ func (sio *SerialIO) Start() error {
 
 // Stop signals us to shut down our serial connection, if one is active
 func (sio *SerialIO) Stop() {
-	if sio.connected {
+	if sio.connected || sio.searching {
 		sio.logger.Debug("Shutting down serial connection")
-		sio.stopChannel <- true
+		select {
+		case sio.stopChannel <- true:
+		default:
+			sio.logger.Debug("Serial stop already pending")
+		}
 	} else {
 		sio.logger.Debug("Not currently connected, nothing to stop")
 	}
@@ -215,6 +273,46 @@ func (sio *SerialIO) close(logger *zap.SugaredLogger) {
 	sio.connected = false
 }
 
+func (sio *SerialIO) waitForExpectedLine(logger *zap.SugaredLogger, conn io.Closer, reader *bufio.Reader, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	closeConn := func() {
+		if err := conn.Close(); err != nil {
+			logger.Debugw("Failed to close serial connection after validation failure", "error", err)
+		}
+	}
+
+	for {
+		readResult := make(chan serialLineReadResult, 1)
+		go func() {
+			line, err := reader.ReadString('\n')
+			readResult <- serialLineReadResult{line: line, err: err}
+		}()
+
+		select {
+		case result := <-readResult:
+			if result.err != nil {
+				closeConn()
+				return fmt.Errorf("read validation line: %w", result.err)
+			}
+
+			if sio.deej.Verbose() {
+				logger.Debugw("Read validation line", "line", result.line)
+			}
+
+			if util.ExpectedLinePattern.MatchString(result.line) {
+				return nil
+			}
+
+			logger.Debugw("Ignoring non-deej serial line during validation", "line", result.line)
+		case <-timer.C:
+			closeConn()
+			return fmt.Errorf("timed out waiting for deej serial data")
+		}
+	}
+}
+
 func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) chan string {
 	ch := make(chan string)
 
@@ -227,7 +325,9 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) c
 					logger.Warnw("Failed to read line from serial", "error", err, "line", line)
 				}
 
-				// just ignore the line, the read loop will stop after this
+				// Si hay un error de lectura, intentamos reconectar
+				sio.handleDisconnect(logger)
+				// si logramos reconectar, retornamos aquí de todas formas, pues el sio.Start levantará un thread nuevo con este loop
 				return
 			}
 
@@ -243,12 +343,36 @@ func (sio *SerialIO) readLine(logger *zap.SugaredLogger, reader *bufio.Reader) c
 	return ch
 }
 
+func (sio *SerialIO) handleDisconnect(logger *zap.SugaredLogger) {
+	// TODO esto podría ser una config
+	const maxRetries = 0               // 0 significa intentos infinitos
+	const retryDelay = 2 * time.Second // Delay entre intentos
+	retries := 0
+
+	for maxRetries == 0 || retries < maxRetries {
+		logger.Infow("Intentando reconectar al Arduino...", "intento", retries+1)
+		sio.refreshArduino()
+
+		if sio.connected {
+			logger.Info("Reconexión exitosa al Arduino")
+			return
+		}
+		if sio.deej.Verbose() {
+			logger.Warnw("Fallo al reconectar", "intento", retries+1)
+		}
+		retries++
+		time.Sleep(retryDelay) // Esperamos antes del siguiente intento
+	}
+
+	logger.Error("No se pudo reconectar al Arduino después de múltiples intentos")
+}
+
 func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
 
 	// this function receives an unsanitized line which is guaranteed to end with LF,
 	// but most lines will end with CRLF. it may also have garbage instead of
 	// deej-formatted values, so we must check for that! just ignore bad ones
-	if !expectedLinePattern.MatchString(line) {
+	if !util.ExpectedLinePattern.MatchString(line) {
 		return
 	}
 
