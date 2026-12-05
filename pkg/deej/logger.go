@@ -2,6 +2,7 @@ package deej
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -15,8 +16,9 @@ const (
 	buildTypeDev     = "dev"
 	buildTypeRelease = "release"
 
-	logDirectory = "logs"
-	logFilename  = "deej-latest-run.log"
+	logDirectory        = "logs"
+	logFilename         = "deej-latest-run.log"
+	previousLogFilename = "deej-previous-run.log"
 )
 
 // NewLogger provides a logger instance for the whole program
@@ -31,7 +33,12 @@ func NewLogger(buildType string) (*zap.SugaredLogger, error) {
 
 		loggerConfig = zap.NewProductionConfig()
 
-		loggerConfig.OutputPaths = []string{filepath.Join(logDirectory, logFilename)}
+		// zap appends to the log file, so without this it would keep every run ever made.
+		// keep the previous run around, since it may hold the reason it ended
+		logPath := filepath.Join(logDirectory, logFilename)
+		rotatePreviousLog(logPath, filepath.Join(logDirectory, previousLogFilename))
+
+		loggerConfig.OutputPaths = []string{logPath}
 		loggerConfig.Encoding = "console"
 
 		// development: debug and above, log to stderr only, colorful
@@ -61,4 +68,15 @@ func NewLogger(buildType string) (*zap.SugaredLogger, error) {
 	sugar := logger.Sugar()
 
 	return sugar, nil
+}
+
+// rotatePreviousLog moves the last run's log aside, replacing the one before it. this is best
+// effort: if it fails (e.g. another deej instance still has the file open) we keep appending
+func rotatePreviousLog(logPath string, previousLogPath string) {
+	if !util.FileExists(logPath) {
+		return
+	}
+
+	// os.Rename replaces an existing previous log, on windows too
+	_ = os.Rename(logPath, previousLogPath)
 }
