@@ -1,7 +1,9 @@
 package deej
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"io/ioutil"
 	"path"
 	"strings"
 	"time"
@@ -34,6 +36,10 @@ type CanonicalConfig struct {
 	stopWatcherChannel chan bool
 
 	reloadConsumers []chan bool
+
+	// sha256 of config.yaml as of the last load attempt. only used from the goroutine doing the loads
+	lastLoadHash [sha256.Size]byte
+	hasLoadHash  bool
 
 	userConfig     *viper.Viper
 	internalConfig *viper.Viper
@@ -121,6 +127,15 @@ func (cc *CanonicalConfig) Load() error {
 		return fmt.Errorf("config file doesn't exist: %s", userConfigFilepath)
 	}
 
+	// remember which contents we're loading (even if they turn out to be invalid), so that
+	// file events that don't change them can be ignored
+	if hash, err := hashFile(userConfigFilepath); err == nil {
+		cc.lastLoadHash = hash
+		cc.hasLoadHash = true
+	} else {
+		cc.hasLoadHash = false
+	}
+
 	// load the user config
 	if err := cc.userConfig.ReadInConfig(); err != nil {
 		cc.logger.Warnw("Viper failed to read user config", "error", err)
@@ -151,14 +166,17 @@ func (cc *CanonicalConfig) Load() error {
 	cc.logger.Infow("Config values",
 		"sliderMapping", cc.SliderMapping,
 		"connectionInfo", cc.ConnectionInfo,
-		"invertSliders", cc.InvertSliders)
+		"invertSliders", cc.InvertSliders,
+		"noiseReduction", cc.NoiseReductionLevel,
+		"autoDetectArduino", cc.AutoDetectArduino)
 
 	return nil
 }
 
-// SubscribeToChanges allows external components to receive updates when the config is reloaded
+// SubscribeToChanges allows external components to receive updates when the config is reloaded.
+// the channel is buffered: reloads that happen while the consumer is busy are coalesced into one
 func (cc *CanonicalConfig) SubscribeToChanges() chan bool {
-	c := make(chan bool)
+	c := make(chan bool, 1)
 	cc.reloadConsumers = append(cc.reloadConsumers, c)
 
 	return c
@@ -169,50 +187,49 @@ func (cc *CanonicalConfig) SubscribeToChanges() chan bool {
 func (cc *CanonicalConfig) WatchConfigFileChanges() {
 	cc.logger.Debugw("Starting to watch user config file for changes", "path", userConfigFilepath)
 
-	const (
-		minTimeBetweenReloadAttempts = time.Millisecond * 500
-		delayBetweenEventAndReload   = time.Millisecond * 50
-	)
+	const delayBetweenEventAndReload = time.Millisecond * 50
 
-	lastAttemptedReload := time.Now()
-
-	// establish watch using viper as opposed to doing it ourselves, though our internal cooldown is still required
+	// establish watch using viper as opposed to doing it ourselves
 	cc.userConfig.WatchConfig()
 	cc.userConfig.OnConfigChange(func(event fsnotify.Event) {
-
-		// when we get a write event...
-		if event.Op&fsnotify.Write == fsnotify.Write {
-
-			now := time.Now()
-
-			// ... check if it's not a duplicate (many editors will write to a file twice)
-			if lastAttemptedReload.Add(minTimeBetweenReloadAttempts).Before(now) {
-
-				// and attempt reload if appropriate
-				cc.logger.Debugw("Config file modified, attempting reload", "event", event)
-
-				// wait a bit to let the editor actually flush the new file contents to disk
-				<-time.After(delayBetweenEventAndReload)
-
-				if err := cc.Load(); err != nil {
-					cc.logger.Warnw("Failed to reload config file", "error", err)
-				} else {
-					cc.logger.Info("Reloaded config successfully")
-					cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
-
-					cc.onConfigReloaded()
-				}
-
-				// don't forget to update the time
-				lastAttemptedReload = now
-			}
-		}
+		cc.handleUserConfigEvent(event, delayBetweenEventAndReload)
 	})
 
 	// wait till they stop us
 	<-cc.stopWatcherChannel
 	cc.logger.Debug("Stopping user config file watcher")
 	cc.userConfig.OnConfigChange(nil)
+}
+
+// handleUserConfigEvent reloads the config when a file event actually changed config.yaml
+func (cc *CanonicalConfig) handleUserConfigEvent(event fsnotify.Event, settleDelay time.Duration) {
+
+	// when we get a write (or a create, from editors that save by replacing the file)...
+	if event.Op&(fsnotify.Write|fsnotify.Create) == 0 {
+		return
+	}
+
+	// wait a bit to let the editor actually flush the new file contents to disk
+	<-time.After(settleDelay)
+
+	// ... only reload if the contents actually changed. many editors write a file twice, and on
+	// windows fsnotify also reports a plain read of the file as a write (it watches last-access times),
+	// so an antivirus or anything else opening config.yaml would otherwise reload it
+	if cc.userConfigUnchanged() {
+		cc.logger.Debugw("Config file event without content changes, ignoring", "event", event)
+		return
+	}
+
+	cc.logger.Debugw("Config file modified, attempting reload", "event", event)
+
+	if err := cc.Load(); err != nil {
+		cc.logger.Warnw("Failed to reload config file", "error", err)
+	} else {
+		cc.logger.Info("Reloaded config successfully")
+		cc.notifier.Notify("Configuration reloaded!", "Your changes have been applied.")
+
+		cc.onConfigReloaded()
+	}
 }
 
 // StopWatchingConfigFile signals our filesystem watcher to stop
@@ -253,7 +270,35 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 func (cc *CanonicalConfig) onConfigReloaded() {
 	cc.logger.Debug("Notifying consumers about configuration reload")
 
+	// never block the file watcher on a busy consumer. if a reload is already pending for it,
+	// it will read the latest config when it gets to it anyway
 	for _, consumer := range cc.reloadConsumers {
-		consumer <- true
+		select {
+		case consumer <- true:
+		default:
+		}
 	}
+}
+
+// userConfigUnchanged reports whether config.yaml still has the contents of the last load attempt
+func (cc *CanonicalConfig) userConfigUnchanged() bool {
+	if !cc.hasLoadHash {
+		return false
+	}
+
+	hash, err := hashFile(userConfigFilepath)
+	if err != nil {
+		return false
+	}
+
+	return hash == cc.lastLoadHash
+}
+
+func hashFile(path string) ([sha256.Size]byte, error) {
+	contents, err := ioutil.ReadFile(path)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("read file for hashing: %w", err)
+	}
+
+	return sha256.Sum256(contents), nil
 }

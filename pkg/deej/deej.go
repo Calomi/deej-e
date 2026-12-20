@@ -141,13 +141,14 @@ func (d *Deej) run() {
 	// watch the config file for changes
 	go d.config.WatchConfigFileChanges()
 
-	// connect to the arduino for the first time
+	// connect to the arduino for the first time. with auto-detect on this never fails: the serial
+	// connection manager keeps searching in the background. with it off, a bad port is reported here
 	go func() {
 		if err := d.serial.Start(); err != nil {
 			d.logger.Warnw("Failed to start first-time serial connection", "error", err)
 
-			if d.config.AutoDetectArduino {
-				d.logger.Warnw("Serial connection ended while auto-detect is enabled, keeping app alive", "error", err)
+			// we're already shutting down (or somehow started twice), nothing to tell the user
+			if errors.Is(err, errSerialStopped) || errors.Is(err, errSerialAlreadyStarted) {
 				return
 			}
 

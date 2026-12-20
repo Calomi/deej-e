@@ -1,6 +1,7 @@
 package util
 
 import (
+	"errors"
 	"sort"
 
 	"go.uber.org/zap"
@@ -10,6 +11,12 @@ import (
 func listAvailableCOMPorts(logger *zap.SugaredLogger) ([]string, error) {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `HARDWARE\DEVICEMAP\SERIALCOMM`, registry.QUERY_VALUE)
 	if err != nil {
+
+		// windows only creates this key while at least one serial device is present
+		if errors.Is(err, registry.ErrNotExist) {
+			return []string{}, nil
+		}
+
 		return nil, err
 	}
 	defer key.Close()
